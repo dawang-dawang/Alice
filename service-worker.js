@@ -4,18 +4,18 @@
    - 其余同源静态资源缓存优先、miss 时下载并缓存 → 日常打开秒开
    版本号：改 app.js/styles.css 等资源时，把 CACHE 名 bump 一次即可（旧缓存自动清理）
 */
-const CACHE = "lifewb-20261120db";
+const CACHE = "lifewb-20261202aa";
 const PRECACHE = [
   "./",
   "./index.html",
-  "./styles.css?v=20261120db",
-  "./app.js?v=20261120db",
-  "./foods_base.js?v=20261120db",
+  "./styles.css?v=20261202aa",
+  "./app.js?v=20261202aa",
+  "./foods_base.js?v=20261202aa",
   "./vue.global.prod.js",
   "./lunar.js",
-  "./plantlib.js",
+  "./plantlib.js?v=20261202aa",
   "./manifest.webmanifest?v=20260811cw",
-  "./icons/工作平台.svg?v=20261120db",
+  "./icons/工作平台.svg?v=20261202aa",
 ];
 
 self.addEventListener("install", (e) => {
