@@ -1860,6 +1860,70 @@ const Workbench = {
 };
 
 /* =========================================================
+   在线查询：JSONP + 百度百科（国内直连）
+   —— 静态站没有后端，跨域取数只有 JSONP 一条路
+   ========================================================= */
+function stripTags(s) {
+  return String(s == null ? "" : s).replace(/<[^>]*>/g, " ").replace(/&nbsp;/g, " ").replace(/\s+/g, " ").trim();
+}
+
+/* JSONP：用 <script> 拉数据，绕过 CORS。cbParam 是接口约定的回调参数名 */
+function jsonpGet(url, cbParam, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const cb = "__pj_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+    const el = document.createElement("script");
+    let over = false;
+    const timer = setTimeout(() => fin(new Error("timeout")), timeoutMs || 9000);
+    function fin(err, data) {
+      if (over) return;
+      over = true;
+      clearTimeout(timer);
+      try { delete window[cb]; } catch (e) { window[cb] = undefined; }
+      if (el.parentNode) el.parentNode.removeChild(el);
+      if (err) reject(err); else resolve(data);
+    }
+    window[cb] = (d) => fin(null, d);
+    el.onerror = () => fin(new Error("jsonp error"));
+    el.src = url + (url.indexOf("?") >= 0 ? "&" : "?") + cbParam + "=" + cb;
+    document.head.appendChild(el);
+  });
+}
+
+/* 百度百科词条：一次查一条最匹配的（国内直连，实测 0.2~0.3s） */
+function baikeLookup(q) {
+  const u = "https://baike.baidu.com/api/openapi/BaikeLemmaCardApi?scope=103&format=json&appid=379020&bk_length=800&bk_key=" + encodeURIComponent(q);
+  return jsonpGet(u, "callback", 9000).then((j) => {
+    if (!j || !j.id || !j.title) return null;   /* id=0 表示没这个词条 */
+    const card = {};
+    (j.card || []).forEach((c) => { if (c.name) card[c.name] = stripTags((c.value || []).join("")); });
+    const full = stripTags(j.abstract || j.desc || "");
+    let latin = card["拉丁学名"] || "";
+    if (!latin) { const m = full.match(/学名[：:]\s*([A-Za-z][^）)]*)/); if (m) latin = m[1].trim(); }
+    return {
+      id: "bk" + j.id, src: "百度百科", title: j.title, img: j.image || "",
+      extract: full.slice(0, 110), full, latin,
+      alias: card["别名"] || "",
+      kind: [card["科"], card["属"]].filter(Boolean).join(" · "),
+    };
+  });
+}
+
+/* 维基百科：百科不通时的兜底（需能连境外） */
+function wikiLookup(q) {
+  const u = "https://zh.wikipedia.org/w/api.php?action=query&format=json&origin=*&generator=search&gsrsearch=" + encodeURIComponent(q + " 植物") + "&gsrlimit=6&prop=pageimages|extracts&exintro&explaintext&pithumbsize=240&piprop=thumbnail";
+  return fetch(u)
+    .then((r) => { if (!r.ok) throw new Error("http " + r.status); return r.json(); })
+    .then((j) => {
+      const pages = j && j.query && j.query.pages ? Object.values(j.query.pages) : [];
+      return pages.filter((p) => p.title).map((p) => ({
+        id: "wk" + p.pageid, src: "维基百科", title: p.title,
+        img: p.thumbnail ? p.thumbnail.source : "",
+        extract: (p.extract || "").slice(0, 110), full: p.extract || "", latin: "", alias: "", kind: "",
+      }));
+    });
+}
+
+/* =========================================================
    组件：我的植物（绿植养护）
    ========================================================= */
 const Plants = {
@@ -1870,6 +1934,7 @@ const Plants = {
     const form = reactive({ show: false, title: "添加植物", id: null, name: "", emoji: "🌷", species: "", location: "", city: "", lightHours: "", waterNeed: "适中", waterInterval: 5, fertilizeInterval: 30, light: "", acquired: todayStr(), img: "", note: "" });
     const care = reactive({ show: false, title: "", id: null, kind: "", date: todayStr(), note: "" });
     const search = reactive({ loading: false, results: [] });
+    const pickInfo = ref("");   /* 选用在线结果后，在名称下方展示学名/别名/科属 */
     const lib = reactive({ kw: "", cat: "全部" });
     const detail = reactive({ show: false, id: null });
     const opForm = reactive({ date: todayStr(), temp: "", weather: "", type: "浇水", detail: "", note: "" });
@@ -1884,27 +1949,38 @@ const Plants = {
     const logList = computed(() => cur.value ? [...(cur.value.logs || [])].sort((a, b) => (b.date < a.date ? -1 : 1)) : []);
     const cares = computed(() => cur.value ? plantNextCares(cur.value) : []);
 
+    /* 在线搜：先查百度百科（国内直连），不通再走维基百科 */
     function searchPlant() {
       const q = lib.kw.trim();
       if (!q) return;
+      if (search.loading) return;
       search.loading = true; search.results = [];
-      const url = "https://zh.wikipedia.org/w/api.php?action=query&format=json&origin=*&generator=search&gsrsearch=" + encodeURIComponent(q + " 植物") + "&gsrlimit=6&prop=pageimages|extracts&exintro&explaintext&pithumbsize=240&piprop=thumbnail";
-      fetch(url).then((r) => { if (!r.ok) throw new Error("http " + r.status); return r.json(); })
-        .then((j) => {
-          const pages = j.query && j.query.pages ? Object.values(j.query.pages) : [];
-          search.results = pages.filter((p) => p.title).map((p) => ({ id: p.pageid, title: p.title, img: p.thumbnail ? p.thumbnail.source : "", extract: (p.extract || "").slice(0, 90) }));
-          search.loading = false;
-          if (!search.results.length) showToast("在线没搜到，试试更常见的名字");
+      const done = (msg) => { search.loading = false; if (msg) showToast(msg); };
+      baikeLookup(q)
+        .then((one) => {
+          if (one) { search.results = [one]; return done(""); }
+          return wikiLookup(q)
+            .then((list) => { search.results = list; done(list.length ? "" : "在线没搜到，换个更常见的名字试试"); })
+            .catch(() => done("百科里没有这个词条"));
         })
-        .catch(() => { search.loading = false; search.results = []; showToast("联网查询暂不可用（网络/服务问题）"); });
+        .catch(() => {
+          /* 百科不通（网络/JSONP 被拦）→ 维基兜底 */
+          wikiLookup(q)
+            .then((list) => { search.results = list; done(list.length ? "" : "在线查询暂不可用（网络/服务问题）"); })
+            .catch(() => done("在线查询暂不可用（网络/服务问题）"));
+        });
     }
     function pickPlant(r) {
-      const name = r.title.replace(/\(.*\)$/, "").replace(/（.*）$/, "").trim();
-      const ex = (r.extract || "") + " " + r.title;
-      form.name = name; form.img = r.img; form.species = r.title;
-      form.waterNeed = /耐旱|多肉|仙人掌/.test(ex) ? "耐旱" : (/喜湿|湿润|水生/.test(ex) ? "喜湿" : "适中");
-      form.fertilizeInterval = /多肉|仙人掌|耐旱/.test(ex) ? 45 : (/开花|花期|花大/.test(ex) ? 15 : 30);
-      form.light = /散射/.test(ex) ? "散射光" : (/耐阴|阴性/.test(ex) ? "耐阴" : (/喜光|全日照|直射|强光/.test(ex) && !/避免|怕|忌|不要/.test(ex) ? "充足光照" : ""));
+      const name = String(r.title || "").replace(/\(.*\)$/, "").replace(/（.*）$/, "").trim();
+      const ex = [r.full, r.extract, r.alias, r.title].filter(Boolean).join(" ");
+      form.name = name || r.title;
+      form.img = r.img || "";
+      form.species = r.latin || r.title;
+      form.waterNeed = /耐旱|多肉|仙人掌|沙漠|肉质|怕涝|积水/.test(ex) ? "耐旱" : (/喜湿|湿润|水生|雨林|沼泽|喜水/.test(ex) ? "喜湿" : "适中");
+      form.fertilizeInterval = /多肉|仙人掌|耐旱|沙漠/.test(ex) ? 45 : (/开花|花期|花大|观花/.test(ex) ? 15 : 30);
+      form.light = /散射/.test(ex) ? "散射光" : (/耐阴|阴性|半阴|忌强光|怕晒/.test(ex) ? "耐阴" : (/喜光|全日照|直射|强光|喜阳/.test(ex) ? "充足光照" : ""));
+      /* 百科带别名/科属时留个痕，在名称下方展示 */
+      pickInfo.value = [r.latin ? "学名 " + r.latin : "", r.alias ? "别名 " + r.alias.slice(0, 36) : "", r.kind || ""].filter(Boolean).join(" · ");
       lib.kw = ""; search.results = [];
       showToast("已选用，补充位置/光照时长后保存");
     }
@@ -1935,8 +2011,8 @@ const Plants = {
     const waterLeft = (p) => (p.lastWater ? dayDiff(addDays(p.lastWater, plantWaterDays(p)), todayStr()) : 0);
     const needsWater = (p) => waterLeft(p) <= 0;
     const needsFert = (p) => (p.lastFertilize ? dayDiff(addDays(p.lastFertilize, p.fertilizeInterval || 30), todayStr()) : 0) <= 0;
-    function openAdd() { Object.assign(form, { show: true, title: "添加植物", id: null, name: "", emoji: "🌷", species: "", location: "", city: "", lightHours: "", waterNeed: "适中", waterInterval: 5, fertilizeInterval: 30, light: "", acquired: todayStr(), img: "", note: "" }); lib.kw = ""; lib.cat = "全部"; search.results = []; }
-    function openEdit(p) { Object.assign(form, { show: true, title: "编辑植物", id: p.id, name: p.name, emoji: p.emoji || "🌷", species: p.species || "", location: p.location || "", city: p.city || "", lightHours: p.lightHours || "", waterNeed: p.waterNeed || "适中", waterInterval: p.waterInterval || 5, fertilizeInterval: p.fertilizeInterval || 30, light: p.light || "", acquired: p.acquired || todayStr(), img: p.img || "", note: p.note || "" }); search.results = []; }
+    function openAdd() { Object.assign(form, { show: true, title: "添加植物", id: null, name: "", emoji: "🌷", species: "", location: "", city: "", lightHours: "", waterNeed: "适中", waterInterval: 5, fertilizeInterval: 30, light: "", acquired: todayStr(), img: "", note: "" }); lib.kw = ""; lib.cat = "全部"; search.results = []; pickInfo.value = ""; }
+    function openEdit(p) { Object.assign(form, { show: true, title: "编辑植物", id: p.id, name: p.name, emoji: p.emoji || "🌷", species: p.species || "", location: p.location || "", city: p.city || "", lightHours: p.lightHours || "", waterNeed: p.waterNeed || "适中", waterInterval: p.waterInterval || 5, fertilizeInterval: p.fertilizeInterval || 30, light: p.light || "", acquired: p.acquired || todayStr(), img: p.img || "", note: p.note || "" }); search.results = []; pickInfo.value = ""; }
     function save() { if (!form.name.trim()) return showToast("名称不能为空");
       if (form.id) { const p = state.plants.find((x) => x.id === form.id); Object.assign(p, { name: form.name.trim(), emoji: form.emoji.trim() || "🌷", species: form.species.trim(), location: form.location.trim(), city: form.city.trim(), lightHours: form.lightHours, waterNeed: form.waterNeed, waterInterval: +form.waterInterval || 5, fertilizeInterval: +form.fertilizeInterval || 30, light: form.light.trim(), acquired: form.acquired, img: form.img.trim(), note: form.note.trim() }); }
       else state.plants.push({ id: uid(), name: form.name.trim(), emoji: form.emoji.trim() || "🌷", species: form.species.trim(), location: form.location.trim(), city: form.city.trim(), lightHours: form.lightHours, waterNeed: form.waterNeed, waterInterval: +form.waterInterval || 5, fertilizeInterval: +form.fertilizeInterval || 30, light: form.light.trim(), acquired: form.acquired, img: form.img.trim(), lastWater: form.acquired, lastFertilize: form.acquired, logs: [], note: form.note.trim() });
@@ -1946,6 +2022,7 @@ const Plants = {
     function del(id) { state.plants = state.plants.filter((x) => x.id !== id); showToast("已删除"); }
     function openDetail(p) { detail.id = p.id; detail.show = true; Object.assign(opForm, { date: todayStr(), temp: p.weather ? p.weather.temp : "", weather: p.weather ? (wIco(p.weather.code) + " " + p.weather.temp + "℃ " + p.weather.hum + "%") : "", type: "浇水", detail: "", note: "" }); }
     function pickLib(p) {
+      pickInfo.value = "";
       form.name = p.name; form.species = p.latin || p.name;
       form.img = "https://3ab55124cc754bb4be8f920a6bfb423d.app.codebuddy.work/images/" + p.id + ".png";
       form.emoji = p.emoji || "🌷";
@@ -1995,7 +2072,7 @@ const Plants = {
           .catch(() => { notes.loading = false; notes.items = [{ k: "提示", v: "联网获取失败，检查网络后重试。" }]; });
       }
     }
-    return { PLANT_LIB, form, care, search, lib, CATS, libList, detail, cur, opForm, opTypes, EMOJIS, emojiOpen, pickEmoji, logList, cares, notes, getNotes, wIco, needsWater, needsFert, waterLeft, openAdd, openEdit, save, openCare, saveCare, del, openDetail, pickLib, saveOp, delLog, searchPlant, pickPlant, fetchWeather };
+    return { PLANT_LIB, form, care, search, pickInfo, lib, CATS, libList, detail, cur, opForm, opTypes, EMOJIS, emojiOpen, pickEmoji, logList, cares, notes, getNotes, wIco, needsWater, needsFert, waterLeft, openAdd, openEdit, save, openCare, saveCare, del, openDetail, pickLib, saveOp, delLog, searchPlant, pickPlant, fetchWeather };
   },
   template: `
   <div>
@@ -2055,11 +2132,11 @@ const Plants = {
             </div>
             <button class="btn sm" @click.stop="pickLib(lp)">选用</button>
           </div>
-          <div v-if="search.results.length" style="font-size:11px;color:var(--text-mute);margin-top:2px">— 在线结果（维基百科） —</div>
+          <div v-if="search.results.length" style="font-size:11px;color:var(--text-mute);margin-top:2px">— 在线结果（{{search.results[0].src}}） —</div>
           <div v-for="r in search.results" :key="'net'+r.id" style="display:flex;gap:8px;align-items:center;background:var(--panel-2);border:1px solid var(--border);border-radius:10px;padding:6px 8px;cursor:pointer" @click="pickPlant(r)">
-            <img v-if="r.img" :src="r.img" style="width:38px;height:38px;border-radius:8px;object-fit:cover;flex-shrink:0" alt="">
+            <img v-if="r.img" :src="r.img" referrerpolicy="no-referrer" style="width:38px;height:38px;border-radius:8px;object-fit:cover;flex-shrink:0;background:#f4efe6" alt="" @error="$event.target.style.display='none'">
             <div style="flex:1;min-width:0">
-              <div style="font-size:13px;font-weight:600"><span class="tag blue" style="font-size:10px;padding:0 5px;margin-right:4px">在线</span>{{r.title}}</div>
+              <div style="font-size:13px;font-weight:600"><span class="tag blue" style="font-size:10px;padding:0 5px;margin-right:4px">在线</span>{{r.title}}<span v-if="r.kind" style="color:var(--text-mute);font-weight:400;font-size:11px"> · {{r.kind}}</span></div>
               <div style="font-size:11.5px;color:var(--text-mute);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{r.extract}}</div>
             </div>
             <button class="btn sm" @click.stop="pickPlant(r)">选用</button>
@@ -2069,7 +2146,9 @@ const Plants = {
         <div v-if="!lib.kw && !libList.length && !search.results.length" style="font-size:11.5px;color:var(--text-mute);margin-top:6px">输入名称实时过滤植物库；点「在线搜」联网补充。</div>
       </div>
       <div class="row">
-        <div class="field"><label>名称</label><input class="input" v-model="form.name"></div>
+        <div class="field"><label>名称</label><input class="input" v-model="form.name">
+          <div v-if="pickInfo" style="font-size:11px;color:var(--text-mute);margin-top:4px;line-height:1.5">🔎 {{pickInfo}}</div>
+        </div>
         <div class="field" style="position:relative">
           <label>头像</label>
           <button type="button" class="emoji-trigger" @click="emojiOpen=!emojiOpen">
