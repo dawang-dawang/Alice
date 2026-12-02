@@ -1879,7 +1879,8 @@ const Plants = {
     function pickEmoji(e) { form.emoji = e; emojiOpen.value = false; }
 
     const cur = computed(() => state.plants.find((x) => x.id === detail.id) || null);
-    const libList = computed(() => PLANT_LIB.filter((x) => (lib.cat === "全部" || x.cat === lib.cat) && (!lib.kw || (x.name + (x.latin || "")).toLowerCase().includes(lib.kw.toLowerCase()))));
+    /* 搜索命中范围：名称 + 学名 + 别名 + 标签（如搜「仙人掌」也能出「仙人球」） */
+    const libList = computed(() => PLANT_LIB.filter((x) => (lib.cat === "全部" || x.cat === lib.cat) && (!lib.kw || (x.name + " " + (x.latin || "") + " " + ((x.alias || []).join(" ")) + " " + ((x.tags || []).join(" "))).toLowerCase().includes(lib.kw.toLowerCase()))));
     const logList = computed(() => cur.value ? [...(cur.value.logs || [])].sort((a, b) => (b.date < a.date ? -1 : 1)) : []);
     const cares = computed(() => cur.value ? plantNextCares(cur.value) : []);
 
@@ -2038,9 +2039,9 @@ const Plants = {
     <modal :show="form.show" :title="form.title" @close="form.show=false">
       <div class="field" v-if="!form.id">
         <label>🌱 搜索植物（植物库 {{PLANT_LIB.length}} 种 + 在线一起搜）</label>
-        <div style="display:flex;gap:6px">
-          <input class="input" v-model="lib.kw" placeholder="输入植物名，如：绿萝 / 龟背竹" @keyup.enter="searchPlant">
-          <button class="btn sm" @click="searchPlant">{{search.loading?'…在线搜':'在线搜'}}</button>
+        <div style="display:flex;gap:6px;align-items:center">
+          <input class="input" style="flex:1 1 auto;min-width:0" v-model="lib.kw" placeholder="输入植物名，如：绿萝 / 龟背竹" @keyup.enter="searchPlant">
+          <button class="btn sm" style="flex:0 0 auto;white-space:nowrap" @click="searchPlant">{{search.loading?'搜索中…':'在线搜'}}</button>
         </div>
         <div v-if="libList.length || search.results.length" style="margin-top:8px;display:flex;flex-direction:column;gap:6px;max-height:140px;overflow-y:auto">
           <div v-for="lp in libList" :key="'lib'+lp.id" @click="pickLib(lp)" style="display:flex;gap:8px;align-items:center;background:var(--panel-2);border:1px solid var(--border);border-radius:10px;padding:6px 8px;cursor:pointer">
