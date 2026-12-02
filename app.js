@@ -4023,3 +4023,62 @@ app.component("brain", Brain);
 
 
 app.mount("#app");
+
+/* =========================================================
+   新版本提示（2026-12-02）
+   —— 只提示、不自动刷新：火狐上 controllerchange + reload 会死循环。
+   做法：异步抓一份带时间戳的 index.html，比对 __APP_VER；
+   不一致就在页面顶部弹一条可点的横幅，用户自己决定何时更新。
+   localStorage 标记保证同一版本每个标签页只提示一次（不反复骚扰）。
+   fetch 带 cache:"no-store" + 随机 query，绕过 SW 缓存与 HTTP 缓存。
+   ========================================================= */
+(function checkNewVersion() {
+  if (typeof window === "undefined" || location.protocol === "file:") return;
+  const cur = window.__APP_VER || "";
+  if (!cur) return;
+  const KEY = "lifeWB:verTipDismissed:" + cur;
+  try { if (localStorage.getItem(KEY)) return; } catch (e) {}
+  setTimeout(function () {
+    fetch("index.html?__vercheck=" + Date.now(), { cache: "no-store" })
+      .then(function (r) { if (!r.ok) throw new Error("http " + r.status); return r.text(); })
+      .then(function (t) {
+        const m = /__APP_VER\s*=\s*"([^"]+)"/.exec(t);
+        if (!m || m[1] === cur) return;
+        try { localStorage.setItem(KEY, "1"); } catch (e) {}
+        showNewVersionBar(m[1]);
+      })
+      .catch(function () { /* 网络不通或 SW 拦截：静默跳过，不影响使用 */ });
+  }, 2500);
+})();
+
+function showNewVersionBar(newVer) {
+  if (document.getElementById("wb-newver")) return;
+  const bar = document.createElement("div");
+  bar.id = "wb-newver";
+  bar.style.cssText = "position:fixed;left:50%;top:10px;transform:translateX(-50%);z-index:99999;display:flex;align-items:center;gap:10px;max-width:min(92vw,520px);padding:9px 12px;border-radius:12px;background:#fffaf0;border:1px solid #e6cdb4;box-shadow:0 6px 24px rgba(0,0,0,.13);font:13px/1.4 system-ui,-apple-system,'Segoe UI',sans-serif;color:#5a4a38";
+  const txt = document.createElement("span");
+  txt.style.cssText = "flex:1;min-width:0";
+  txt.innerHTML = "🔄 发现新版本 <b>" + newVer.replace(/[^\dA-Za-z]/g, "") + "</b>，当前是旧版。更新后在线搜才能用。";
+  const go = document.createElement("button");
+  go.textContent = "立即更新";
+  go.style.cssText = "flex:0 0 auto;border:0;border-radius:8px;background:#2f855a;color:#fff;padding:6px 12px;font-size:12.5px;cursor:pointer";
+  const close = document.createElement("button");
+  close.textContent = "✕";
+  close.title = "暂时忽略";
+  close.style.cssText = "flex:0 0 auto;border:0;background:transparent;color:#9a8d7e;font-size:15px;cursor:pointer;padding:0 3px";
+  function dismiss() { try { bar.parentNode && bar.parentNode.removeChild(bar); } catch (e) {} }
+  close.onclick = dismiss;
+  go.onclick = function () {
+    go.textContent = "更新中…"; go.disabled = true;
+    const jobs = [];
+    if (typeof caches !== "undefined") {
+      jobs.push(caches.keys().then(function (ks) { return Promise.all(ks.map(function (k) { return caches.delete(k); })); }).catch(function () {}));
+    }
+    if (navigator.serviceWorker && navigator.serviceWorker.getRegistrations) {
+      jobs.push(navigator.serviceWorker.getRegistrations().then(function (rs) { return Promise.all(rs.map(function (r) { return r.unregister(); })); }).catch(function () {}));
+    }
+    Promise.all(jobs).then(function () { location.reload(true); });
+  };
+  bar.appendChild(txt); bar.appendChild(go); bar.appendChild(close);
+  document.body.appendChild(bar);
+}
